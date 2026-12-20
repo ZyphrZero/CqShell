@@ -4610,3 +4610,401 @@ fn touch_medium_workbench_scrollbar_handles_two_line_rows_without_underflow() {
     }
     let _ = render_clash_frame_text(&mut app, 59, 34);
 }
+
+#[test]
+fn mobaxterm_backspace_ctrl_h_and_repeat_work_across_all_text_inputs() {
+    use super::{clash::state::ClashModal, docker::state::DockerModal};
+    use crate::ops::{clash::model::ClashTab, docker::model::DockerTab};
+    use crossterm::event::{Event as Input, KeyEventKind, KeyEventState};
+
+    let (_temp, mut app) = test_app("zh-CN");
+    let ctrl_h = || KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    let raw_bs = || KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::NONE);
+    let repeat_bs = || KeyEvent {
+        code: KeyCode::Backspace,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Repeat,
+        state: KeyEventState::NONE,
+    };
+
+    // 1. Parameter Form (`clash.sub.add`: name + url)
+    let sub_spec = crate::actions::find("clash.sub.add").unwrap();
+    app.open_form(sub_spec, super::state::FormMode::Run)
+        .unwrap();
+    for ch in "demo123".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.form.as_ref().unwrap().values[0].text, "demo12");
+    app.handle_key(raw_bs()).unwrap();
+    assert_eq!(app.form.as_ref().unwrap().values[0].text, "demo1");
+    super::dispatch_input(&mut app, Input::Key(repeat_bs())).unwrap();
+    assert_eq!(app.form.as_ref().unwrap().values[0].text, "demo");
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert!(app.form.is_none());
+
+    // 2. Command Palette
+    app.handle_key(key(KeyCode::Char('/'))).unwrap();
+    for ch in "bbrx".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.command_palette.as_ref().unwrap().query.text, "bbr");
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+
+    // 3. Clash inline filter + DelaySettings modal (including Ctrl+H, Ctrl+U, and ignoring Alt+char)
+    app.open_clash(ClashTab::Proxies, false, false);
+    app.clash.filtering = true;
+    for ch in "jp-01".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.clash.filter.text, "jp-01");
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.clash.filter.text, "jp-0");
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.clash.filter.text, "");
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+
+    app.clash.modal = Some(ClashModal::DelaySettings {
+        url: super::input::InputBuffer::new("https://example.com/204x".into()),
+        timeout: super::input::InputBuffer::new("5000".into()),
+        active_field: 0,
+        error: None,
+    });
+    app.handle_key(ctrl_h()).unwrap();
+    match app.clash.modal.as_ref().unwrap() {
+        ClashModal::DelaySettings { url, .. } => {
+            assert_eq!(url.text, "https://example.com/204");
+        }
+        other => panic!("unexpected clash modal: {other:?}"),
+    }
+    app.clash.modal = None;
+
+    // 4. Docker inline filter, log search, and text modals
+    app.open_docker(DockerTab::Containers, false, false);
+    app.docker.filtering = true;
+    for ch in "web9".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.docker.filter.text, "web");
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+
+    app.docker.logs.searching = true;
+    for ch in "err!".chars() {
+        app.handle_key(key(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.docker.logs.search.text, "err");
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+
+    app.docker.modal = Some(DockerModal::PullImage {
+        reference: super::input::InputBuffer::new("nginx:latestx".into()),
+        error: None,
+    });
+    app.handle_key(ctrl_h()).unwrap();
+    match app.docker.modal.as_ref().unwrap() {
+        DockerModal::PullImage { reference, .. } => {
+            assert_eq!(reference.text, "nginx:latest");
+        }
+        other => panic!("unexpected docker modal: {other:?}"),
+    }
+    app.docker.modal = None;
+
+    // 5. Ctrl+H outside text inputs does not erroneously trigger `h` navigation or drawer tab switch
+    app.goto_nav(NavTarget::Group(0));
+    app.handle_key(ctrl_h()).unwrap();
+    assert_eq!(app.nav, NavTarget::Group(0));
+}
+
+#[test]
+fn bracketed_paste_and_right_click_mouse_pause_work_across_text_inputs() {
+    use super::{
+        clash::state::ClashModal,
+        docker::state::DockerModal,
+        layout::{FormGeometry, LayoutRegions},
+    };
+    use crate::{
+        config::Preferences,
+        ops::{clash::model::ClashTab, docker::model::DockerTab},
+        theme::Background,
+    };
+    use crossterm::event::{Event as Input, MouseButton, MouseEvent, MouseEventKind};
+
+    let area = Rect::new(0, 0, 120, 36);
+    let rclick = |x: u16, y: u16| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    let (_temp, mut app) = test_app("zh-CN");
+    app.viewport = area;
+    assert!(app.wants_mouse_capture());
+
+    // 1. Pasting on Overview does NOT execute random hotkeys like `q`
+    let eff = super::dispatch_input(&mut app, Input::Paste("qrx".into())).unwrap();
+    assert!(matches!(eff, super::state::Effect::None));
+    assert_eq!(app.nav, NavTarget::Overview);
+
+    // 2. Clash subscription form: right-clicking directly on the `url` field focuses it,
+    // pauses mouse capture with a clear toast, then Bracketed Paste inserts the URL and resumes mouse capture.
+    let sub_spec = crate::actions::find("clash.sub.add").unwrap();
+    app.open_form(sub_spec, super::state::FormMode::Run)
+        .unwrap();
+    assert_eq!(app.form.as_ref().unwrap().index, 0);
+    let geom = FormGeometry::compute(area, app.form.as_ref().unwrap(), &app);
+    let url_rect = geom.fields[1];
+    app.handle_mouse(rclick(url_rect.x + 2, url_rect.y), area)
+        .unwrap();
+    assert_eq!(app.form.as_ref().unwrap().index, 1);
+    assert!(!app.wants_mouse_capture());
+    assert!(app.mouse_paste_paused);
+    assert_eq!(
+        app.toast.as_ref().map(|t| t.text.as_str()),
+        Some(app.ctx.i18n.text("toast.mouse_paste_paused"))
+    );
+
+    // Bracketed paste with trailing CRLF pastes cleanly without submitting and restores mouse capture.
+    super::dispatch_input(
+        &mut app,
+        Input::Paste("https://example.com/sub?token=abc\r\n".into()),
+    )
+    .unwrap();
+    assert!(app.form.is_some());
+    assert_eq!(
+        app.form.as_ref().unwrap().values[1].text,
+        "https://example.com/sub?token=abc"
+    );
+    assert!(app.wants_mouse_capture());
+    assert!(!app.mouse_paste_paused);
+    assert!(app.toast.is_none());
+
+    // Right-clicking pauses mouse; moving focus onto non-editable chip (`use`) auto-resumes mouse capture.
+    app.handle_mouse(rclick(url_rect.x + 2, url_rect.y), area)
+        .unwrap();
+    assert!(!app.wants_mouse_capture());
+    app.handle_key(key(KeyCode::Tab)).unwrap();
+    assert_eq!(app.form.as_ref().unwrap().index, 2);
+    assert!(app.wants_mouse_capture());
+
+    // Esc also auto-resumes mouse capture when closing an editable form.
+    app.form.as_mut().unwrap().index = 0;
+    app.handle_mouse(rclick(geom.fields[0].x + 2, geom.fields[0].y), area)
+        .unwrap();
+    assert!(!app.wants_mouse_capture());
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert!(app.form.is_none());
+    assert!(app.wants_mouse_capture());
+
+    // 3. Command Palette right-click pause + Bracketed Paste
+    app.handle_key(key(KeyCode::Char('/'))).unwrap();
+    app.handle_mouse(rclick(60, 14), area).unwrap();
+    assert!(!app.wants_mouse_capture());
+    super::dispatch_input(&mut app, Input::Paste("clash.sub\n".into())).unwrap();
+    assert_eq!(
+        app.command_palette.as_ref().unwrap().query.text,
+        "clash.sub"
+    );
+    assert!(app.wants_mouse_capture());
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+
+    // 4. Clash DelaySettings modal & Clash filter paste
+    app.open_clash(ClashTab::Proxies, false, false);
+    app.clash.modal = Some(ClashModal::DelaySettings {
+        url: super::input::InputBuffer::new(String::new()),
+        timeout: super::input::InputBuffer::new("5000".into()),
+        active_field: 0,
+        error: None,
+    });
+    super::dispatch_input(&mut app, Input::Paste("https://example.net/204\r\n".into())).unwrap();
+    match app.clash.modal.as_ref().unwrap() {
+        ClashModal::DelaySettings { url, .. } => assert_eq!(url.text, "https://example.net/204"),
+        other => panic!("unexpected clash modal: {other:?}"),
+    }
+    app.clash.modal = None;
+
+    app.clash.filtering = true;
+    super::dispatch_input(&mut app, Input::Paste("sg-node\n".into())).unwrap();
+    assert_eq!(app.clash.filter.text, "sg-node");
+    app.clash.filtering = false;
+
+    // 5. Docker modal & Docker filter paste + right-click filter bar
+    app.open_docker(DockerTab::Containers, false, false);
+    let regions = LayoutRegions::compute(area, &app);
+    let filter_bar = regions.docker.as_ref().unwrap().filter_bar;
+    app.handle_mouse(rclick(filter_bar.x + 2, filter_bar.y), area)
+        .unwrap();
+    assert!(app.docker.filtering);
+    assert!(!app.wants_mouse_capture());
+    super::dispatch_input(&mut app, Input::Paste("nginx\r\n".into())).unwrap();
+    assert_eq!(app.docker.filter.text, "nginx");
+    assert!(app.wants_mouse_capture());
+    app.docker.filtering = false;
+
+    app.docker.modal = Some(DockerModal::PullImage {
+        reference: super::input::InputBuffer::new(String::new()),
+        error: None,
+    });
+    super::dispatch_input(&mut app, Input::Paste("ghcr.io/example/app:1.0\n".into())).unwrap();
+    match app.docker.modal.as_ref().unwrap() {
+        DockerModal::PullImage { reference, .. } => {
+            assert_eq!(reference.text, "ghcr.io/example/app:1.0");
+        }
+        other => panic!("unexpected docker modal: {other:?}"),
+    }
+    app.docker.modal = None;
+
+    // 6. Plain ASCII theme in en-US renders the Form + mouse-paused toast 100% pure 7-bit ASCII
+    let (_temp_en, mut app_en) = test_app("en-US");
+    app_en
+        .preview_theme("plain", Background::Detected((0, 0, 0)))
+        .unwrap();
+    let en_sub_spec = crate::actions::find("clash.sub.add").unwrap();
+    app_en
+        .open_form(en_sub_spec, super::state::FormMode::Run)
+        .unwrap();
+    let en_geom = FormGeometry::compute(area, app_en.form.as_ref().unwrap(), &app_en);
+    app_en
+        .handle_mouse(rclick(en_geom.fields[1].x + 2, en_geom.fields[1].y), area)
+        .unwrap();
+    for (w, h) in [(120u16, 36u16), (80, 24)] {
+        let rendered = render_clash_frame_text(&mut app_en, w, h);
+        assert!(
+            rendered.is_ascii(),
+            "non-ASCII in plain mouse-paste toast ({w}x{h}):\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Mouse paused: right-click to paste"),
+            "missing paste hint toast ({w}x{h}):\n{rendered}"
+        );
+    }
+
+    // 7. `--no-mouse` / `mouse_capture = Some(false)` keeps mouse capture permanently disabled
+    let prefs = Preferences {
+        mouse_capture: Some(false),
+        ..Default::default()
+    };
+    app_en.configure_theme(None, None, None, None, Background::Disabled, &prefs);
+    assert!(!app_en.wants_mouse_capture());
+    app_en.toast = None;
+    app_en
+        .handle_mouse(rclick(en_geom.fields[1].x + 2, en_geom.fields[1].y), area)
+        .unwrap();
+    assert!(!app_en.mouse_paste_paused);
+    assert!(app_en.toast.is_none());
+}
+
+#[test]
+fn color_depth_quantization_eliminates_rgb_cells_for_xshell_ansi256_ansi16_and_none() {
+    use crate::{
+        ops::{clash::model::ClashTab, docker::model::DockerTab},
+        theme::ColorDepth,
+    };
+    use ratatui::style::Color;
+
+    let (_temp, mut app) = test_app("zh-CN");
+    app.clash.snapshot = super::clash::fixture::sample_snapshot();
+    app.docker = super::docker::fixture::fixture_docker_state(app.now);
+
+    let check_buffer = |app: &mut App, depth: ColorDepth, label: &str| {
+        app.color_depth = depth;
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut indexed_seen = 0usize;
+        for cell in &buf.content {
+            match depth {
+                ColorDepth::TrueColor => {}
+                ColorDepth::Ansi256 => {
+                    assert!(
+                        !matches!(cell.fg, Color::Rgb(..)) && !matches!(cell.bg, Color::Rgb(..)),
+                        "RGB color leaked into Ansi256 buffer ({label}): fg={:?} bg={:?}",
+                        cell.fg,
+                        cell.bg
+                    );
+                    for c in [cell.fg, cell.bg] {
+                        if let Color::Indexed(idx) = c {
+                            assert!(
+                                idx >= 16,
+                                "Ansi256 quantizer must not emit remappable 0..=15 ({label}): {idx}"
+                            );
+                            indexed_seen += 1;
+                        }
+                    }
+                }
+                ColorDepth::Ansi16 => {
+                    assert!(
+                        !matches!(cell.fg, Color::Rgb(..) | Color::Indexed(..))
+                            && !matches!(cell.bg, Color::Rgb(..) | Color::Indexed(..)),
+                        "non-Ansi16 color leaked ({label}): fg={:?} bg={:?}",
+                        cell.fg,
+                        cell.bg
+                    );
+                }
+                ColorDepth::None => {
+                    assert_eq!(
+                        (cell.fg, cell.bg),
+                        (Color::Reset, Color::Reset),
+                        "color leaked under ColorDepth::None ({label})"
+                    );
+                }
+            }
+        }
+        if depth == ColorDepth::Ansi256 {
+            assert!(
+                indexed_seen > 0,
+                "expected quantized 256-color cells in {label}"
+            );
+        }
+    };
+
+    for depth in [ColorDepth::Ansi256, ColorDepth::Ansi16, ColorDepth::None] {
+        // Overview
+        app.goto_nav(NavTarget::Overview);
+        check_buffer(&mut app, depth, "overview");
+
+        // Form modal (`clash.sub.add`)
+        let sub_spec = crate::actions::find("clash.sub.add").unwrap();
+        app.open_form(sub_spec, super::state::FormMode::Run)
+            .unwrap();
+        check_buffer(&mut app, depth, "form");
+        app.form = None;
+
+        // Terminal Prompt Preview Studio (uses hardcoded RGB cells in `terminal_preview.rs`)
+        let term_spec = crate::actions::find("terminal.preview").unwrap();
+        app.activate_action(term_spec).unwrap();
+        check_buffer(&mut app, depth, "prompt_preview");
+        app.prompt_preview = None;
+
+        // Mihomo workspace (traffic & overview RGB gradients)
+        app.open_clash(ClashTab::Overview, false, false);
+        check_buffer(&mut app, depth, "clash");
+
+        // Docker workspace
+        app.open_docker(DockerTab::Containers, false, false);
+        check_buffer(&mut app, depth, "docker");
+    }
+
+    // CLI `terminal.preview` formatting also avoids `38;2`/`48;2` under Ansi256/Ansi16/None
+    let opts = crate::ops::terminal::Options::default();
+    let lines = crate::ops::terminal::preview_lines(
+        &opts,
+        "vps-01",
+        crate::ops::terminal::PreviewScenario::Normal,
+        72,
+        false,
+    );
+    let ansi256 =
+        crate::ops::terminal::format_preview_lines_with_depth(&lines, ColorDepth::Ansi256);
+    assert!(ansi256.contains("38;5;") || ansi256.contains("48;5;"));
+    assert!(!ansi256.contains("38;2;") && !ansi256.contains("48;2;"));
+    let ansi16 = crate::ops::terminal::format_preview_lines_with_depth(&lines, ColorDepth::Ansi16);
+    assert!(!ansi16.contains("38;2;") && !ansi16.contains("48;2;") && !ansi16.contains("38;5;"));
+    let plain = crate::ops::terminal::format_preview_lines_with_depth(&lines, ColorDepth::None);
+    assert!(!plain.contains("\x1b["));
+}

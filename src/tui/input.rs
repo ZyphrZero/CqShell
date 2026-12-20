@@ -12,8 +12,22 @@ impl InputBuffer {
         Self { text, cursor }
     }
     pub fn insert(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+    }
+    /// Insert pasted text at the cursor, stripping control characters (such as CR/LF)
+    /// so single-line inputs remain intact and trailing newlines never trigger accidental submits.
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        let clean = sanitize_single_line(text);
+        if clean.is_empty() {
+            return false;
+        }
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+        true
     }
     pub fn left(&mut self) {
         if self.cursor > 0 {
@@ -72,6 +86,10 @@ impl InputBuffer {
     }
 }
 
+pub(super) fn sanitize_single_line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +108,19 @@ mod tests {
         assert!(cursor < 6);
         input.clear();
         assert_eq!(input.cursor, 0);
+    }
+
+    #[test]
+    fn paste_sanitizes_control_chars_and_preserves_cursor_order() {
+        let mut input = InputBuffer::new("https://".into());
+        assert!(input.insert_str("example.com/sub?\r\ntoken=abc\x08\n"));
+        assert_eq!(input.text, "https://example.com/sub?token=abc");
+        assert_eq!(input.cursor, input.text.len());
+        input.left();
+        assert!(input.insert_str("中文"));
+        assert_eq!(input.text, "https://example.com/sub?token=ab中文c");
+        assert!(!input.insert_str("\r\n\t\x00"));
+        input.insert('\x08');
+        assert_eq!(input.text, "https://example.com/sub?token=ab中文c");
     }
 }

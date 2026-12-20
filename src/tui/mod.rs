@@ -70,7 +70,8 @@ use crate::{
 };
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event as Input, KeyEventKind, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event as Input, KeyEventKind, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -397,22 +398,41 @@ fn disable_raw_mode_retry() -> io::Result<()> {
     }
 }
 
-fn disable_mouse_capture() -> io::Result<()> {
+fn set_mouse_capture(enabled: bool) -> io::Result<()> {
     let mut stdout = io::stdout();
-    execute!(stdout, DisableMouseCapture).and_then(|()| stdout.flush())
+    if enabled {
+        execute!(stdout, EnableMouseCapture)
+    } else {
+        execute!(stdout, DisableMouseCapture)
+    }
+    .and_then(|()| stdout.flush())
 }
 
-fn enter() -> io::Result<()> {
+fn disable_mouse_capture() -> io::Result<()> {
+    set_mouse_capture(false)
+}
+
+fn enter(mouse_capture: bool) -> io::Result<()> {
     terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
-    if let Err(err) = execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        crossterm::cursor::Hide
-    )
-    .and_then(|()| stdout.flush())
-    {
+    let res = if mouse_capture {
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        )
+    } else {
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            crossterm::cursor::Hide
+        )
+    }
+    .and_then(|()| stdout.flush());
+    if let Err(err) = res {
         let _ = leave();
         return Err(err);
     }
@@ -424,16 +444,18 @@ fn leave() -> io::Result<()> {
         let _ = disable_raw_mode_retry();
         return Ok(());
     }
-    // Disable mouse capture and leave the alternate screen while raw mode (ECHO off)
-    // is still active so in-flight mouse packets are never echoed. DisableMouseCapture
-    // is emitted both before and after LeaveAlternateScreen for terminals that track
-    // DEC mouse modes per screen buffer.
+    // Disable mouse capture and bracketed paste before leaving the alternate screen while raw
+    // mode (ECHO off) is still active so in-flight mouse packets are never echoed. Both are
+    // emitted before and after LeaveAlternateScreen for terminals that track DEC private modes
+    // per screen buffer.
     let mut stdout = io::stdout();
     let screen_res = execute!(
         stdout,
         DisableMouseCapture,
+        DisableBracketedPaste,
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableBracketedPaste,
         crossterm::cursor::Show
     )
     .and_then(|()| stdout.flush());
@@ -450,9 +472,10 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Restores raw mode, alternate screen, and mouse capture even if an external I/O operation fails.
+/// Restores raw mode, alternate screen, bracketed paste, and mouse capture even if an external I/O operation fails.
 struct ExternalSessionGuard<'a> {
     terminal: &'a mut DefaultTerminal,
+    mouse_capture: bool,
 }
 
 impl Drop for ExternalSessionGuard<'_> {
@@ -460,7 +483,7 @@ impl Drop for ExternalSessionGuard<'_> {
         if tty_disconnected() {
             return;
         }
-        let _ = enter();
+        let _ = enter(self.mouse_capture);
         drain_terminal_events();
         if !tty_disconnected() {
             let _ = self.terminal.clear();
@@ -474,7 +497,7 @@ fn is_coalescible_input(input: &Input) -> bool {
             matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
         }
         Input::Resize(_, _) | Input::FocusGained | Input::FocusLost => true,
-        Input::Key(key) => key.kind != KeyEventKind::Press,
+        Input::Key(key) => !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat),
         #[allow(unreachable_patterns)]
         _ => false,
     }
@@ -482,7 +505,10 @@ fn is_coalescible_input(input: &Input) -> bool {
 
 fn dispatch_input(app: &mut App, input: Input) -> Result<Effect> {
     match input {
-        Input::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        Input::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            app.handle_key(key)
+        }
+        Input::Paste(text) => app.handle_paste(&text),
         Input::Mouse(mouse) => app.handle_mouse(mouse, app.viewport),
         Input::Resize(cols, rows) => {
             app.viewport = ratatui::layout::Rect::new(0, 0, cols, rows);
@@ -532,8 +558,11 @@ fn run_plain_view(
     content: &str,
     i18n: &crate::i18n::I18n,
     cancel: &AtomicBool,
+    restore_mouse: bool,
 ) -> io::Result<()> {
-    struct MouseRestoreGuard;
+    struct MouseRestoreGuard {
+        restore_mouse: bool,
+    }
     impl Drop for MouseRestoreGuard {
         fn drop(&mut self) {
             if tty_disconnected() {
@@ -541,8 +570,12 @@ fn run_plain_view(
             }
             drain_terminal_events();
             let mut stdout = io::stdout();
-            let _ = execute!(stdout, EnableMouseCapture, crossterm::cursor::Hide)
-                .and_then(|()| stdout.flush());
+            let res = if self.restore_mouse {
+                execute!(stdout, EnableMouseCapture, crossterm::cursor::Hide)
+            } else {
+                execute!(stdout, crossterm::cursor::Hide)
+            };
+            let _ = res.and_then(|()| stdout.flush());
         }
     }
 
@@ -550,7 +583,7 @@ fn run_plain_view(
     execute!(stdout, DisableMouseCapture, crossterm::cursor::Hide)?;
     stdout.flush()?;
     drain_terminal_events();
-    let _restore = MouseRestoreGuard;
+    let _restore = MouseRestoreGuard { restore_mouse };
 
     let lines: Vec<&str> = if content.is_empty() {
         vec![""]
@@ -604,7 +637,7 @@ fn run_plain_view(
             PollReady::Ready => {}
         }
         if let Input::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 continue;
             }
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -678,9 +711,13 @@ impl App {
         self.record_start(&task);
 
         if jobs.iter().any(|(spec, _)| spec.external) {
+            let restore_mouse = self.wants_mouse_capture();
             leave()?;
             let io_res = {
-                let _restore = ExternalSessionGuard { terminal };
+                let _restore = ExternalSessionGuard {
+                    terminal,
+                    mouse_capture: restore_mouse,
+                };
                 println!("{}", self.ctx.i18n.text("ui.external"));
                 let report = perform(&self.ctx, &task);
                 self.record_report(&report);
@@ -741,6 +778,10 @@ pub fn run_with_target(
     if ctx.cancel.load(Ordering::SeqCst) || tty_disconnected() {
         return Ok(());
     }
+    let color_depth = detect::detect_color_depth(&ctx.cancel);
+    if ctx.cancel.load(Ordering::SeqCst) || tty_disconnected() {
+        return Ok(());
+    }
 
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -748,8 +789,10 @@ pub fn run_with_target(
         previous(info);
     }));
 
-    enter()?;
+    let initial_mouse = preferences.mouse_capture.unwrap_or(true);
+    enter(initial_mouse)?;
     let _guard = TerminalGuard;
+    let mut mouse_capture_active = initial_mouse;
 
     // Drain any residual terminal query replies before entering the interactive loop.
     drain_terminal_events();
@@ -774,6 +817,7 @@ pub fn run_with_target(
     let mut last_clash_log_stream = false;
 
     let mut app = App::new(ctx);
+    app.color_depth = color_depth;
     app.configure_theme(
         theme_flag,
         std::env::var("CQS_THEME").ok().as_deref(),
@@ -929,6 +973,12 @@ pub fn run_with_target(
             if had_toast && app.toast.is_none() {
                 dirty = true;
             }
+            app.sync_mouse_paste_state();
+            let want_mouse = app.wants_mouse_capture();
+            if want_mouse != mouse_capture_active && !tty_disconnected() {
+                let _ = set_mouse_capture(want_mouse);
+                mouse_capture_active = want_mouse;
+            }
             // Skip redundant full-frame redraws when idle with no animations, spinners, or state
             // changes; refresh relative age readouts at most once per second.
             let age_tick = (app.nav == state::NavTarget::Overview
@@ -1004,13 +1054,16 @@ pub fn run_with_target(
                     if let Some(old) = log_streamer.take() {
                         old.stop();
                     }
+                    let restore_mouse = app.wants_mouse_capture();
                     leave()?;
                     let exec_res = {
                         let _restore = ExternalSessionGuard {
                             terminal: &mut terminal,
+                            mouse_capture: restore_mouse,
                         };
                         docker_actions::run_interactive_exec(&app.ctx, &spec)
                     };
+                    mouse_capture_active = restore_mouse;
                     app.docker.invalidate_inspects();
                     docker_monitor.send(MonitorCmd::ForceRefresh);
                     exec_res
@@ -1023,6 +1076,7 @@ pub fn run_with_target(
                     &content,
                     &app.ctx.i18n,
                     &app.ctx.cancel,
+                    mouse_capture_active,
                 )
                 .map_err(Error::from),
                 Ok(Effect::None) => Ok(()),

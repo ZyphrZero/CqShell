@@ -155,6 +155,11 @@ pub(super) fn highlight_spans(
 }
 
 pub(super) fn draw(app: &App, frame: &mut Frame) {
+    draw_inner(app, frame);
+    quantize_buffer(frame.buffer_mut(), app.color_depth);
+}
+
+fn draw_inner(app: &App, frame: &mut Frame) {
     app.selectable_panes.borrow_mut().clear();
     let area = frame.area();
     let theme = &app.theme.active;
@@ -303,6 +308,45 @@ pub(super) fn draw(app: &App, frame: &mut Frame) {
         logs::draw_modal(app, frame, area, modal_alpha);
     } else if app.command_palette.is_some() {
         modals::draw_palette(app, frame, area, modal_alpha);
+    }
+}
+
+fn quantize_color(
+    color: ratatui::style::Color,
+    depth: crate::theme::ColorDepth,
+) -> ratatui::style::Color {
+    use crate::theme::{Color as ThemeColor, ColorDepth, derive};
+    use ratatui::style::Color;
+    match depth {
+        ColorDepth::TrueColor => color,
+        ColorDepth::None => Color::Reset,
+        ColorDepth::Ansi256 => match color {
+            Color::Rgb(r, g, b) => Color::Indexed(derive::rgb_to_xterm256(r, g, b)),
+            other => other,
+        },
+        ColorDepth::Ansi16 => match color {
+            Color::Rgb(r, g, b) => {
+                tokens::to_color(ThemeColor::Ansi(derive::rgb_to_ansi16(r, g, b)))
+            }
+            Color::Indexed(idx) if idx >= 16 => {
+                let (r, g, b) = derive::xterm256_to_rgb(idx);
+                tokens::to_color(ThemeColor::Ansi(derive::rgb_to_ansi16(r, g, b)))
+            }
+            Color::Indexed(idx) => tokens::to_color(ThemeColor::Ansi(
+                crate::theme::Ansi16::ALL[usize::from(idx)],
+            )),
+            other => other,
+        },
+    }
+}
+
+fn quantize_buffer(buf: &mut ratatui::buffer::Buffer, depth: crate::theme::ColorDepth) {
+    if depth == crate::theme::ColorDepth::TrueColor {
+        return;
+    }
+    for cell in &mut buf.content {
+        cell.fg = quantize_color(cell.fg, depth);
+        cell.bg = quantize_color(cell.bg, depth);
     }
 }
 

@@ -909,3 +909,425 @@ fn tui_exits_promptly_when_pty_disconnects() {
         );
     }
 }
+
+#[test]
+fn no_mouse_flag_is_documented_in_bilingual_help() {
+    let temp = tempfile::tempdir().unwrap();
+    for (locale, expected) in [
+        ("en-US", "Disable terminal mouse capture"),
+        ("zh-CN", "禁用终端鼠标捕获"),
+    ] {
+        let out = cli(temp.path())
+            .args(["--lang", locale, "--help"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("--no-mouse"), "{stdout}");
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_pty_handles_ctrl_h_backspace_bracketed_paste_and_right_click_release() {
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::process::CommandExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let run_pty_session = |extra_args: &[&str], exercise_paste_flow: bool| -> (Vec<u8>, String) {
+        let mut master = -1;
+        let mut slave = -1;
+        let size = libc::winsize {
+            ws_row: 36,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size,
+                )
+            },
+            0
+        );
+        for fd in [master, slave] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                assert!(flags >= 0);
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+            }
+        }
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = cli(temp.path());
+        command
+            .env("TERM", "xterm-256color")
+            .env("CQS_STATE_DIR", temp.path().join("state"))
+            .args(["--lang", "en-US"])
+            .args(extra_args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(slave);
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut cpr_replied = 0usize;
+        let mut osc_replied = 0usize;
+        let mut stage = 0u8;
+        let mut stage_mark = 0usize;
+        let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        loop {
+            match master.read(&mut buf) {
+                Ok(n) if n > 0 => bytes.extend_from_slice(&buf[..n]),
+                _ => {}
+            }
+            let osc_cnt = bytes.windows(6).filter(|w| *w == b"\x1b]11;?").count();
+            while osc_replied < osc_cnt {
+                let _ = master.write_all(b"\x1b]11;rgb:0000/0000/0000\x07\x1b[?1;2c");
+                osc_replied += 1;
+            }
+            let cpr_cnt = bytes.windows(4).filter(|w| *w == b"\x1b[6n").count();
+            while cpr_replied < cpr_cnt {
+                let _ = master.write_all(b"\x1b[1;1R");
+                cpr_replied += 1;
+            }
+
+            let plain = ansi
+                .replace_all(&String::from_utf8_lossy(&bytes), "")
+                .into_owned();
+            let delta_plain = ansi
+                .replace_all(&String::from_utf8_lossy(&bytes[stage_mark..]), "")
+                .into_owned();
+            if !exercise_paste_flow {
+                if stage == 0 && plain.contains("CqShell") {
+                    master.write_all(b"q").unwrap();
+                    stage = 1;
+                }
+            } else {
+                match stage {
+                    0 if plain.contains("CqShell") => {
+                        // Open Command Palette.
+                        stage_mark = bytes.len();
+                        master.write_all(b"/").unwrap();
+                        stage = 1;
+                    }
+                    1 if delta_plain.contains("Type a name or action ID") => {
+                        // Bracketed paste into Command Palette with trailing CRLF must insert text
+                        // without submitting on CRLF.
+                        stage_mark = bytes.len();
+                        master
+                            .write_all(b"\x1b[200~clash.sub.add\r\n\x1b[201~")
+                            .unwrap();
+                        stage = 2;
+                    }
+                    2 if delta_plain.contains("clash.sub.add") => {
+                        // Press Enter to open the `clash.sub.add` Form (exact Issue #1 workflow).
+                        stage_mark = bytes.len();
+                        master.write_all(b"\r").unwrap();
+                        stage = 3;
+                    }
+                    3 if delta_plain.contains("cqs run clash.sub.add") => {
+                        // Type "myx" into `name`, delete 'x' with raw ASCII BS 0x08 (^H), Tab to `url`,
+                        // and right-click inside the centered Form modal (SGR 1-based col=60, row=18).
+                        stage_mark = bytes.len();
+                        master
+                            .write_all(b"myx\x08\t\x1b[<2;60;18M\x1b[<2;60;18m")
+                            .unwrap();
+                        stage = 4;
+                    }
+                    4 if bytes[stage_mark..].windows(8).any(|w| w == b"\x1b[?1000l")
+                        && delta_plain.contains("Mouse paused: right-click to paste") =>
+                    {
+                        // Simulate MobaXterm native right-click paste of a Clash subscription URL
+                        // wrapped in Bracketed Paste with trailing CRLF.
+                        stage_mark = bytes.len();
+                        master
+                            .write_all(b"\x1b[200~https://example.com/sub\r\n\x1b[201~")
+                            .unwrap();
+                        stage = 5;
+                    }
+                    5 if delta_plain.contains("https://example.com/sub")
+                        && delta_plain.contains("--set url=https://example.com/sub")
+                        && bytes[stage_mark..].windows(8).any(|w| w == b"\x1b[?1000h") =>
+                    {
+                        // Exit cleanly via Ctrl+C (avoids Esc+q being parsed as Alt+q).
+                        master.write_all(b"\x03").unwrap();
+                        stage = 6;
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(status) = child.try_wait().unwrap() {
+                while let Ok(n) = master.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                assert!(status.success(), "{}", String::from_utf8_lossy(&bytes));
+                let final_plain = ansi
+                    .replace_all(&String::from_utf8_lossy(&bytes), "")
+                    .into_owned();
+                return (bytes, final_plain);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("PTY paste test timed out at stage {stage}: {delta_plain}");
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    // 1. Default mode: enables bracketed paste + mouse capture, handles 0x08 (^H) backspace,
+    // releases mouse on right-click, pastes via bracketed paste, resumes mouse, and disables both on exit.
+    let (bytes, plain) = run_pty_session(&[], true);
+    assert!(
+        bytes.windows(8).any(|w| w == b"\x1b[?2004h"),
+        "TUI startup must enable bracketed paste"
+    );
+    assert!(
+        bytes.windows(8).any(|w| w == b"\x1b[?2004l"),
+        "TUI exit must disable bracketed paste"
+    );
+    assert!(
+        plain.contains("name=my --set url=https://example.com/sub"),
+        "Expected Ctrl+H backspace ('myx' -> 'my') + pasted URL in form preview:\n{plain}"
+    );
+
+    // 2. `--no-mouse` mode: enables bracketed paste, never enables mouse capture.
+    let (no_mouse_bytes, _) = run_pty_session(&["--no-mouse"], false);
+    assert!(
+        no_mouse_bytes.windows(8).any(|w| w == b"\x1b[?2004h"),
+        "`--no-mouse` must still enable bracketed paste"
+    );
+    assert!(
+        !no_mouse_bytes.windows(8).any(|w| w == b"\x1b[?1000h")
+            && !no_mouse_bytes.windows(8).any(|w| w == b"\x1b[?1006h"),
+        "`--no-mouse` must not enable terminal mouse capture"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_pty_downgrades_truecolor_for_xshell_and_preserves_truecolor_when_probed() {
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        os::unix::process::CommandExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone, Copy)]
+    enum ReplyMode {
+        /// Xshell 8 default (`Use true color` unchecked): ignores DECRQSS, replies only to DA1.
+        Da1Only,
+        /// Modern TrueColor terminal over SSH (no `COLORTERM`): replies to DECRQSS with 48;2;1;2;3 + DA1.
+        DecrqssTrueColor,
+        /// Static env override (`COLORTERM=truecolor`): no DECRQSS probe needed.
+        EnvTrueColor,
+    }
+
+    let run_case = |term_val: &str, colorterm: Option<&str>, mode: ReplyMode| -> Vec<u8> {
+        let mut master = -1;
+        let mut slave = -1;
+        let size = libc::winsize {
+            ws_row: 36,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size,
+                )
+            },
+            0
+        );
+        for fd in [master, slave] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                assert!(flags >= 0);
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+            }
+        }
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = cli(temp.path());
+        command
+            .env_remove("COLORTERM")
+            .env_remove("CQS_COLOR")
+            .env_remove("NO_COLOR")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("WT_SESSION")
+            .env("TERM", term_val)
+            .env("CQS_STATE_DIR", temp.path().join("state"))
+            .args(["--lang", "en-US"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        if let Some(ct) = colorterm {
+            command.env("COLORTERM", ct);
+        }
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(slave);
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut osc_replied = 0usize;
+        let mut decrqss_replied = 0usize;
+        let mut cpr_replied = 0usize;
+        let mut quit_sent = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        loop {
+            match master.read(&mut buf) {
+                Ok(n) if n > 0 => bytes.extend_from_slice(&buf[..n]),
+                _ => {}
+            }
+            // Reply only to DA1 for OSC 11 (simulating Xshell 8 which does not reply to OSC 11).
+            let osc_cnt = bytes.windows(6).filter(|w| *w == b"\x1b]11;?").count();
+            while osc_replied < osc_cnt {
+                let _ = master.write_all(b"\x1b[?1;2c");
+                osc_replied += 1;
+            }
+            // Reply to DECRQSS probe (`ESC P $ q m ESC \`) according to terminal profile.
+            let decrqss_cnt = bytes.windows(7).filter(|w| *w == b"\x1bP$qm\x1b\\").count();
+            while decrqss_replied < decrqss_cnt {
+                match mode {
+                    ReplyMode::Da1Only => {
+                        let _ = master.write_all(b"\x1b[?1;2c");
+                    }
+                    ReplyMode::DecrqssTrueColor => {
+                        let _ = master.write_all(b"\x1bP1$r0;48;2;1;2;3m\x1b\\\x1b[?1;2c");
+                    }
+                    ReplyMode::EnvTrueColor => {
+                        panic!("COLORTERM=truecolor should skip DECRQSS probe");
+                    }
+                }
+                decrqss_replied += 1;
+            }
+            let cpr_cnt = bytes.windows(4).filter(|w| *w == b"\x1b[6n").count();
+            while cpr_replied < cpr_cnt {
+                let _ = master.write_all(b"\x1b[1;1R");
+                cpr_replied += 1;
+            }
+            if !quit_sent && bytes.windows(7).any(|w| w == b"CqShell") {
+                master.write_all(b"q").unwrap();
+                quit_sent = true;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                while let Ok(n) = master.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                assert!(status.success(), "{}", String::from_utf8_lossy(&bytes));
+                return bytes;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("PTY color capability test timed out");
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    fn alt_screen_slice(bytes: &[u8]) -> &[u8] {
+        let start = bytes
+            .windows(8)
+            .position(|w| w == b"\x1b[?1049h")
+            .expect("TUI must enter alternate screen");
+        &bytes[start..]
+    }
+
+    // 1. Xshell 8 default (`TERM=xterm`, no `COLORTERM`, no DECRQSS truecolor):
+    // MUST emit ZERO 24-bit RGB sequences after entering alternate screen, using 256-color instead.
+    for term_val in ["xterm", "xterm-256color"] {
+        let bytes = run_case(term_val, None, ReplyMode::Da1Only);
+        let screen = alt_screen_slice(&bytes);
+        assert!(
+            !screen.windows(7).any(|w| w == b"\x1b[38;2;")
+                && !screen.windows(7).any(|w| w == b"\x1b[48;2;"),
+            "Xshell ({term_val}) without truecolor must not receive 24-bit RGB SGR sequences"
+        );
+        assert!(
+            screen.windows(7).any(|w| w == b"\x1b[38;5;")
+                || screen.windows(7).any(|w| w == b"\x1b[48;5;"),
+            "Xshell ({term_val}) should render cleanly with xterm 256-color sequences"
+        );
+    }
+
+    // 2. TrueColor terminal over SSH (stripped `COLORTERM`, replies to DECRQSS): preserves 24-bit RGB.
+    let probed = run_case("xterm-256color", None, ReplyMode::DecrqssTrueColor);
+    let probed_screen = alt_screen_slice(&probed);
+    assert!(
+        probed_screen.windows(7).any(|w| w == b"\x1b[38;2;")
+            || probed_screen.windows(7).any(|w| w == b"\x1b[48;2;"),
+        "Probed TrueColor terminal must retain 24-bit RGB rendering"
+    );
+
+    // 3. Explicit `COLORTERM=truecolor` skips probe and emits full 24-bit RGB.
+    let env_tc = run_case("xterm", Some("truecolor"), ReplyMode::EnvTrueColor);
+    let env_screen = alt_screen_slice(&env_tc);
+    assert!(
+        env_screen.windows(7).any(|w| w == b"\x1b[38;2;")
+            || env_screen.windows(7).any(|w| w == b"\x1b[48;2;"),
+        "COLORTERM=truecolor must retain 24-bit RGB rendering"
+    );
+}

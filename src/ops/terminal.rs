@@ -1472,13 +1472,50 @@ pub fn preview_lines(
 
 /// Format preview lines with truecolor ANSI SGR escapes (`color = true`) or plain text (`color = false`).
 pub fn format_preview_lines(lines: &[PreviewLine], color: bool) -> String {
+    let depth = if color {
+        crate::theme::ColorDepth::TrueColor
+    } else {
+        crate::theme::ColorDepth::None
+    };
+    format_preview_lines_with_depth(lines, depth)
+}
+
+/// Format preview lines at the specified terminal [`crate::theme::ColorDepth`].
+pub fn format_preview_lines_with_depth(
+    lines: &[PreviewLine],
+    depth: crate::theme::ColorDepth,
+) -> String {
+    use crate::theme::{Ansi16, ColorDepth, derive};
+
+    fn ansi16_code(ansi: Ansi16, bg: bool) -> u8 {
+        let base = match ansi {
+            Ansi16::Black => 30,
+            Ansi16::Red => 31,
+            Ansi16::Green => 32,
+            Ansi16::Yellow => 33,
+            Ansi16::Blue => 34,
+            Ansi16::Magenta => 35,
+            Ansi16::Cyan => 36,
+            Ansi16::White => 37,
+            Ansi16::BrightBlack => 90,
+            Ansi16::BrightRed => 91,
+            Ansi16::BrightGreen => 92,
+            Ansi16::BrightYellow => 93,
+            Ansi16::BrightBlue => 94,
+            Ansi16::BrightMagenta => 95,
+            Ansi16::BrightCyan => 96,
+            Ansi16::BrightWhite => 97,
+        };
+        if bg { base + 10 } else { base }
+    }
+
     let mut out = String::new();
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         for span in &line.spans {
-            if !color {
+            if depth == ColorDepth::None {
                 out.push_str(&span.text);
                 continue;
             }
@@ -1490,10 +1527,28 @@ pub fn format_preview_lines(lines: &[PreviewLine], color: bool) -> String {
                 codes.push("2".to_owned());
             }
             if let Some((r, g, b)) = span.fg {
-                codes.push(format!("38;2;{r};{g};{b}"));
+                match depth {
+                    ColorDepth::TrueColor => codes.push(format!("38;2;{r};{g};{b}")),
+                    ColorDepth::Ansi256 => {
+                        codes.push(format!("38;5;{}", derive::rgb_to_xterm256(r, g, b)));
+                    }
+                    ColorDepth::Ansi16 => {
+                        codes.push(ansi16_code(derive::rgb_to_ansi16(r, g, b), false).to_string());
+                    }
+                    ColorDepth::None => {}
+                }
             }
             if let Some((r, g, b)) = span.bg {
-                codes.push(format!("48;2;{r};{g};{b}"));
+                match depth {
+                    ColorDepth::TrueColor => codes.push(format!("48;2;{r};{g};{b}")),
+                    ColorDepth::Ansi256 => {
+                        codes.push(format!("48;5;{}", derive::rgb_to_xterm256(r, g, b)));
+                    }
+                    ColorDepth::Ansi16 => {
+                        codes.push(ansi16_code(derive::rgb_to_ansi16(r, g, b), true).to_string());
+                    }
+                    ColorDepth::None => {}
+                }
             }
             if codes.is_empty() {
                 out.push_str(&span.text);
@@ -1507,6 +1562,21 @@ pub fn format_preview_lines(lines: &[PreviewLine], color: bool) -> String {
         }
     }
     out
+}
+
+fn cli_preview_color_depth() -> crate::theme::ColorDepth {
+    use crate::theme::{ColorProbePlan, plan_color_depth};
+    match plan_color_depth(
+        std::env::var("NO_COLOR").ok().as_deref(),
+        std::env::var("CQS_COLOR").ok().as_deref(),
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("WT_SESSION").ok().as_deref(),
+    ) {
+        ColorProbePlan::Definite(depth) => depth,
+        ColorProbePlan::ProbeTrueColor { fallback } => fallback,
+    }
 }
 
 fn emit_preview(ctx: &Context, ansi_text: &str, plain_text: &str, use_ansi: bool) {
@@ -1543,9 +1613,12 @@ pub fn preview(
         return Err(Error::new("error.input", shell));
     }
 
-    let use_ansi = ctx.events.is_none()
-        && std::io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none();
+    let preview_depth = if ctx.events.is_none() && std::io::stdout().is_terminal() {
+        cli_preview_color_depth()
+    } else {
+        crate::theme::ColorDepth::None
+    };
+    let use_ansi = preview_depth != crate::theme::ColorDepth::None;
     let host = sysinfo::System::host_name().unwrap_or_else(|| "vps-sg-01".into());
     let i = &ctx.i18n;
 
@@ -1580,7 +1653,7 @@ pub fn preview(
                 ctx,
                 &format!(
                     "\x1b[2m{label}\x1b[0m\n{}",
-                    format_preview_lines(&lines, true)
+                    format_preview_lines_with_depth(&lines, preview_depth)
                 ),
                 &format!("{label}\n{}", format_preview_lines(&lines, false)),
                 use_ansi,
@@ -1610,7 +1683,7 @@ pub fn preview(
                 ctx,
                 &format!(
                     "\x1b[2m{label}\x1b[0m\n{}",
-                    format_preview_lines(&lines, true)
+                    format_preview_lines_with_depth(&lines, preview_depth)
                 ),
                 &format!("{label}\n{}", format_preview_lines(&lines, false)),
                 use_ansi,
@@ -1652,7 +1725,7 @@ pub fn preview(
             ctx,
             &format!(
                 "\x1b[2m{heading}\x1b[0m\n{}",
-                format_preview_lines(&lines, true)
+                format_preview_lines_with_depth(&lines, preview_depth)
             ),
             &format!("{heading}\n{}", format_preview_lines(&lines, false)),
             use_ansi,

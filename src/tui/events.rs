@@ -19,8 +19,106 @@ use std::time::{Duration, Instant};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(420);
 
+/// Normalize terminal key quirks before routing.
+///
+/// MobaXterm, PuTTY, and legacy xterm sessions commonly send ASCII BS (`0x08` / `^H`)
+/// for Backspace, which `crossterm` parses as `Ctrl+H` (or `Char('\x08')` under CSI u).
+/// No CqShell screen binds `Ctrl+H`, so translating it to `KeyCode::Backspace` fixes
+/// every text input uniformly without affecting other shortcuts.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    let is_ctrl_h = matches!(key.code, KeyCode::Char('h' | 'H'))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    if is_ctrl_h || matches!(key.code, KeyCode::Char('\x08' | '\x7f')) {
+        key.code = KeyCode::Backspace;
+        key.modifiers.remove(KeyModifiers::CONTROL);
+    }
+    key
+}
+
 impl App {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<Effect> {
+        let key = normalize_key(key);
+        let res = self.handle_key_inner(key);
+        self.sync_mouse_paste_state();
+        res
+    }
+
+    pub(super) fn handle_paste(&mut self, text: &str) -> Result<Effect> {
+        self.drag_select = None;
+        let res = self.handle_paste_inner(text);
+        if self.mouse_paste_paused {
+            self.resume_mouse_after_paste(true);
+        }
+        res
+    }
+
+    fn handle_paste_inner(&mut self, text: &str) -> Result<Effect> {
+        // Follow the exact Overlay Priority Stack used by `overlay_kind()` and `handle_key()`.
+        if self.confirmation.is_some()
+            || self.loading.is_some()
+            || self.socks_secret.is_some()
+            || self.mcp_access.is_some()
+        {
+            return Ok(Effect::None);
+        }
+        if let Some(form) = self.form.as_mut() {
+            if let Some(picker) = form.picker.as_mut() {
+                if picker.filter.insert_str(text) {
+                    picker.cursor = 0;
+                }
+                return Ok(Effect::None);
+            }
+            let n = form.values.len();
+            if form.index < n {
+                if form.listed(form.index) {
+                    let seed = super::input::sanitize_single_line(text);
+                    if !seed.is_empty() {
+                        form.error = None;
+                        form.open_picker(seed, false);
+                    }
+                } else if form.spec.fields[form.index].editable()
+                    && form.values[form.index].insert_str(text)
+                {
+                    form.error = None;
+                }
+            }
+            return Ok(Effect::None);
+        }
+        if self.prompt_preview.is_some() {
+            return Ok(Effect::None);
+        }
+        if self.docker_has_modal() {
+            self.docker_modal_paste(text);
+            return Ok(Effect::None);
+        }
+        if self.clash_has_modal() {
+            self.clash_modal_paste(text);
+            return Ok(Effect::None);
+        }
+        if self.notice.is_some() || self.help || self.log_modal {
+            return Ok(Effect::None);
+        }
+        if let Some(pal) = self.command_palette.as_mut() {
+            if pal.query.insert_str(text) {
+                pal.cursor = 0;
+            }
+            return Ok(Effect::None);
+        }
+        if self.sidebar_overlay || self.theme_drawer.is_some() {
+            return Ok(Effect::None);
+        }
+        if self.is_docker_view() {
+            self.docker_paste(text);
+            return Ok(Effect::None);
+        }
+        if self.is_clash_view() {
+            self.clash_paste(text);
+        }
+        Ok(Effect::None)
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> Result<Effect> {
         self.drag_select = None;
         // Global interrupt: Ctrl+C always interrupts; Q while running requests graceful exit.
         let ctrl_c = matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -474,13 +572,14 @@ impl App {
                 match key.code {
                     KeyCode::Backspace => pal.query.backspace(),
                     KeyCode::Delete => pal.query.delete(),
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         pal.query.clear();
                     }
                     KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        if !c.is_control()
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
                         pal.query.insert(c);
                     }
@@ -585,13 +684,14 @@ impl App {
                 match key.code {
                     KeyCode::Backspace => picker.filter.backspace(),
                     KeyCode::Delete => picker.filter.delete(),
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         picker.filter.clear();
                     }
                     KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        if !c.is_control()
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
                         picker.filter.insert(c);
                     }
@@ -806,6 +906,7 @@ impl App {
             KeyCode::Char(c)
                 if form.index < n
                     && form.listed(form.index)
+                    && !c.is_control()
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -817,7 +918,7 @@ impl App {
                 };
                 form.open_picker(seed, false);
             }
-            KeyCode::Char('u')
+            KeyCode::Char('u' | 'U')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && form.index < n
                     && form.spec.fields[form.index].editable() =>
@@ -838,6 +939,7 @@ impl App {
             KeyCode::Char(c)
                 if form.index < n
                     && form.spec.fields[form.index].editable()
+                    && !c.is_control()
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -1005,6 +1107,12 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> Result<Effect> {
+        let res = self.handle_mouse_inner(event, area);
+        self.sync_mouse_paste_state();
+        res
+    }
+
+    fn handle_mouse_inner(&mut self, event: MouseEvent, area: Rect) -> Result<Effect> {
         let point: Position = (event.column, event.row).into();
         self.hover = Some(point);
         if !layout::fits(area) {
@@ -1262,6 +1370,11 @@ impl App {
                         return self.pick_choice(value);
                     }
                 }
+                MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+                    if geom.modal.contains(point) =>
+                {
+                    self.pause_mouse_for_paste();
+                }
                 _ => {}
             }
             return Ok(Effect::None);
@@ -1270,39 +1383,56 @@ impl App {
         // 4. Form
         if let Some(form) = &self.form {
             let geom = FormGeometry::compute(area, form, self);
-            if event.kind == MouseEventKind::Down(MouseButton::Left) {
-                if !geom.modal.contains(point) {
-                    self.form = None;
-                    return Ok(Effect::None);
-                }
-                match hit_best(
-                    [(geom.buttons[0], 0u8), (geom.buttons[1], 1u8)],
-                    point,
-                    slop,
-                ) {
-                    Some(0) => return self.submit_form(),
-                    Some(1) => {
+            match event.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if !geom.modal.contains(point) {
                         self.form = None;
                         return Ok(Effect::None);
                     }
-                    _ => {}
-                }
-                if let Some((fi, ci)) = geom.chip_at(point, slop) {
-                    let form = self.form.as_mut().unwrap();
-                    form.index = fi;
-                    form.values[fi].replace(form.spec.fields[fi].choices[ci].into());
-                } else if let Some(fi) = geom.field_at(point) {
-                    let form = self.form.as_mut().unwrap();
-                    form.index = fi;
-                    if form.listed(fi) {
-                        form.open_picker(String::new(), false);
-                    } else if !form.chip_field(fi)
-                        && !form.preset_chips(fi)
-                        && !form.spec.fields[fi].choices.is_empty()
-                    {
-                        self.cycle_field(true);
+                    match hit_best(
+                        [(geom.buttons[0], 0u8), (geom.buttons[1], 1u8)],
+                        point,
+                        slop,
+                    ) {
+                        Some(0) => return self.submit_form(),
+                        Some(1) => {
+                            self.form = None;
+                            return Ok(Effect::None);
+                        }
+                        _ => {}
+                    }
+                    if let Some((fi, ci)) = geom.chip_at(point, slop) {
+                        let form = self.form.as_mut().unwrap();
+                        form.index = fi;
+                        form.values[fi].replace(form.spec.fields[fi].choices[ci].into());
+                    } else if let Some(fi) = geom.field_at(point) {
+                        let form = self.form.as_mut().unwrap();
+                        form.index = fi;
+                        if form.listed(fi) {
+                            form.open_picker(String::new(), false);
+                        } else if !form.chip_field(fi)
+                            && !form.preset_chips(fi)
+                            && !form.spec.fields[fi].choices.is_empty()
+                        {
+                            self.cycle_field(true);
+                        }
                     }
                 }
+                MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+                    if geom.modal.contains(point) =>
+                {
+                    if let Some(fi) = geom.field_at(point)
+                        && form.spec.fields[fi].editable()
+                    {
+                        self.form.as_mut().unwrap().index = fi;
+                        self.pause_mouse_for_paste();
+                    } else if form.index < form.values.len()
+                        && form.spec.fields[form.index].editable()
+                    {
+                        self.pause_mouse_for_paste();
+                    }
+                }
+                _ => {}
             }
             return Ok(Effect::None);
         }
@@ -1476,6 +1606,11 @@ impl App {
                         self.command_palette = None;
                         return self.execute_palette_item(item, false);
                     }
+                }
+                MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+                    if geom.modal.contains(point) =>
+                {
+                    self.pause_mouse_for_paste();
                 }
                 _ => {}
             }

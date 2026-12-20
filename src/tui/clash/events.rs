@@ -27,6 +27,31 @@ impl App {
         self.clash.modal.is_some()
     }
 
+    pub(in crate::tui) fn clash_modal_has_text_input(&self) -> bool {
+        matches!(self.clash.modal, Some(ClashModal::DelaySettings { .. }))
+    }
+
+    pub(in crate::tui) fn clash_modal_paste(&mut self, text: &str) {
+        if let Some(ClashModal::DelaySettings {
+            url,
+            timeout,
+            active_field,
+            error,
+        }) = self.clash.modal.as_mut()
+        {
+            let buf = if *active_field == 0 { url } else { timeout };
+            if buf.insert_str(text) {
+                *error = None;
+            }
+        }
+    }
+
+    pub(in crate::tui) fn clash_paste(&mut self, text: &str) {
+        if self.clash.filtering && self.clash.filter.insert_str(text) {
+            self.clash.clamp_cursors();
+        }
+    }
+
     fn clash_toast_key(&mut self, key: &str, tone: Tone) {
         let msg = self.ctx.i18n.text(key).to_owned();
         self.toast(msg, tone);
@@ -1239,7 +1264,16 @@ impl App {
             KeyCode::Right => self.clash.filter.right(),
             KeyCode::Home => self.clash.filter.home(),
             KeyCode::End => self.clash.filter.end(),
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.clash.filter.clear();
+                self.clash.clamp_cursors();
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.clash.filter.insert(c);
                 self.clash.clamp_cursors();
             }
@@ -1332,7 +1366,17 @@ impl App {
                     let buf = if *active_field == 0 { url } else { timeout };
                     buf.end();
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let buf = if *active_field == 0 { url } else { timeout };
+                    buf.clear();
+                    *error = None;
+                }
+                KeyCode::Char(c)
+                    if !c.is_control()
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     let buf = if *active_field == 0 { url } else { timeout };
                     buf.insert(c);
                     *error = None;
@@ -1781,6 +1825,36 @@ impl App {
             }
             return Ok(Effect::None);
         }
+        if matches!(
+            event.kind,
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+        ) {
+            if let Some(modal) = self.clash.modal.clone()
+                && matches!(modal, ClashModal::DelaySettings { .. })
+            {
+                let density = self.resolved_density(area);
+                let slop = density.slop_enabled();
+                let geom =
+                    ClashModalGeometry::compute(area, &modal, &self.clash, &self.ctx.i18n, density);
+                if geom.contains(pos) {
+                    if let Some(idx) = hit_best(
+                        geom.field_rects
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(i, r)| (r, i)),
+                        pos,
+                        slop,
+                    ) && let Some(ClashModal::DelaySettings { active_field, .. }) =
+                        self.clash.modal.as_mut()
+                    {
+                        *active_field = idx;
+                    }
+                    self.pause_mouse_for_paste();
+                }
+            }
+            return Ok(Effect::None);
+        }
         if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             return Ok(Effect::None);
         }
@@ -2056,7 +2130,27 @@ impl App {
                 return Ok(self.clash_scroll(up));
             }
             MouseEventKind::Down(MouseButton::Left) => false,
-            MouseEventKind::Down(MouseButton::Right) => true,
+            MouseEventKind::Down(MouseButton::Right) => {
+                if clash_body_filter_bar(&geom.body)
+                    .is_some_and(|bar| bar.width > 0 && bar.contains(pos))
+                {
+                    self.clash.filtering = true;
+                    self.pause_mouse_for_paste();
+                    return Ok(Effect::None);
+                }
+                true
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if clash_body_filter_bar(&geom.body)
+                    .is_some_and(|bar| bar.width > 0 && bar.contains(pos))
+                {
+                    self.clash.filtering = true;
+                    self.pause_mouse_for_paste();
+                } else if self.clash.filtering {
+                    self.pause_mouse_for_paste();
+                }
+                return Ok(Effect::None);
+            }
             _ => return Ok(Effect::None),
         };
 
@@ -2094,6 +2188,9 @@ impl App {
                 };
             }
         } else if !matches!(geom.body, ClashBodyGeom::Proxies(_)) {
+            if self.clash.filtering {
+                self.pause_mouse_for_paste();
+            }
             return Ok(Effect::None);
         }
 
@@ -2557,6 +2654,9 @@ impl App {
                     }
                     return Ok(self.clash_select_current_node());
                 }
+                if right_click && self.clash.filtering {
+                    self.pause_mouse_for_paste();
+                }
             }
             ClashBodyGeom::Profiles(pf) => {
                 let mut btns = Vec::new();
@@ -2924,5 +3024,16 @@ impl App {
             ClashTab::Overview => {}
         }
         Effect::None
+    }
+}
+
+fn clash_body_filter_bar(body: &ClashBodyGeom) -> Option<Rect> {
+    match body {
+        ClashBodyGeom::Proxies(g) => Some(g.filter_bar),
+        ClashBodyGeom::Profiles(g) => Some(g.filter_bar),
+        ClashBodyGeom::Rules(g) => Some(g.filter_bar),
+        ClashBodyGeom::Connections(g) => Some(g.filter_bar),
+        ClashBodyGeom::Tools(g) => Some(g.filter_bar),
+        _ => None,
     }
 }

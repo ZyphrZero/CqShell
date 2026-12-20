@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub language: Option<String>,
@@ -21,6 +21,9 @@ pub struct Preferences {
     /// Terminal background detection; `None` means enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_background: Option<bool>,
+    /// Terminal mouse capture in TUI; `None` means enabled (`false` keeps native right-click paste/selection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_capture: Option<bool>,
     /// Keep terminal canvas transparent instead of painting layered background fills.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transparent_bg: Option<bool>,
@@ -204,6 +207,7 @@ mod tests {
             .prop_map(String::from),
         );
         let detect_background = prop::option::of(any::<bool>());
+        let mouse_capture = prop::option::of(any::<bool>());
         let transparent_bg = prop::option::of(any::<bool>());
         let reduced_motion = prop::option::of(any::<bool>());
         let ui_density = prop::option::of(
@@ -238,6 +242,7 @@ mod tests {
                 theme,
                 style,
                 detect_background,
+                mouse_capture,
                 transparent_bg,
             ),
             (
@@ -261,6 +266,7 @@ mod tests {
                         theme,
                         style,
                         detect_background,
+                        mouse_capture,
                         transparent_bg,
                     ),
                     (
@@ -281,6 +287,7 @@ mod tests {
                     theme,
                     style,
                     detect_background,
+                    mouse_capture,
                     transparent_bg,
                     reduced_motion,
                     ui_density,
@@ -312,6 +319,7 @@ mod tests {
         for text in [
             "theme = 1\n",
             "detect_background = \"yes\"\n",
+            "mouse_capture = \"no\"\n",
             "github_proxy_enabled = \"on\"\n",
             "github_proxy = 42\n",
             "ui_density = true\n",
@@ -343,6 +351,7 @@ mod tests {
                 theme: None,
                 style: None,
                 detect_background: None,
+                mouse_capture: None,
                 transparent_bg: None,
                 reduced_motion: None,
                 ui_density: None,

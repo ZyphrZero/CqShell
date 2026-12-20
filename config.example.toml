@@ -7,6 +7,7 @@ language = "zh-CN"
 # ui_density = "auto"
 # sidebar_collapsed = false
 # detect_background = true
+# mouse_capture = true
 # locale_dir = "/absolute/path/to/locales"
 # github_proxy_enabled = false
 # github_proxy = "https://gh-proxy.com/"

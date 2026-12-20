@@ -1,7 +1,7 @@
 //! WCAG 2.x color math (sRGB relative luminance, contrast ratio, RGB blending) and adaptive
 //! layered-surface palette derivation.
 
-use super::{Color, Palette};
+use super::{Ansi16, Color, Palette};
 
 pub const WHITE: (u8, u8, u8) = (0xff, 0xff, 0xff);
 pub const BLACK: (u8, u8, u8) = (0, 0, 0);
@@ -31,6 +31,105 @@ pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
     let channel =
         |from: u8, to: u8| (f64::from(from) + (f64::from(to) - f64::from(from)) * t).round() as u8;
     (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+}
+
+/// Fast O(1) perceptual quantization of 24-bit RGB into the xterm 256-color palette
+/// (strictly using indices `16..=255` so user-customized ANSI `0..=15` themes never distort colors).
+pub fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    fn nearest_cube(c: u8) -> usize {
+        if c < 48 {
+            0
+        } else if c < 115 {
+            1
+        } else {
+            ((usize::from(c) - 35) / 40).min(5)
+        }
+    }
+    fn redmean_dist2(a: (u8, u8, u8), b: (u8, u8, u8)) -> i64 {
+        let rm = (i64::from(a.0) + i64::from(b.0)) / 2;
+        let dr = i64::from(a.0) - i64::from(b.0);
+        let dg = i64::from(a.1) - i64::from(b.1);
+        let db = i64::from(a.2) - i64::from(b.2);
+        (((512 + rm) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rm) * db * db) >> 8)
+    }
+
+    let cr = nearest_cube(r);
+    let cg = nearest_cube(g);
+    let cb = nearest_cube(b);
+    let cube_idx = (16 + 36 * cr + 6 * cg + cb) as u8;
+    let cube_rgb = (LEVELS[cr], LEVELS[cg], LEVELS[cb]);
+
+    let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000;
+    let gray_step = if luma < 8 {
+        0u8
+    } else if luma >= 238 {
+        23u8
+    } else {
+        ((luma - 8 + 5) / 10).min(23) as u8
+    };
+    let gray_idx = 232 + gray_step;
+    let gray_v = 8 + gray_step * 10;
+    let gray_rgb = (gray_v, gray_v, gray_v);
+
+    if redmean_dist2((r, g, b), gray_rgb) < redmean_dist2((r, g, b), cube_rgb) {
+        gray_idx
+    } else {
+        cube_idx
+    }
+}
+
+/// Convert an xterm 256-color index (`0..=255`) into its standard reference RGB value.
+pub fn xterm256_to_rgb(idx: u8) -> (u8, u8, u8) {
+    const ANSI16_RGB: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match idx {
+        0..=15 => ANSI16_RGB[usize::from(idx)],
+        16..=231 => {
+            let n = usize::from(idx - 16);
+            (LEVELS[n / 36], LEVELS[(n / 6) % 6], LEVELS[n % 6])
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            (v, v, v)
+        }
+    }
+}
+
+/// Quantize a 24-bit RGB color to the closest standard 16-color ANSI palette entry.
+pub fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Ansi16 {
+    let mut best = Ansi16::White;
+    let mut best_d = i64::MAX;
+    for (idx, ansi) in Ansi16::ALL.into_iter().enumerate() {
+        let (pr, pg, pb) = xterm256_to_rgb(idx as u8);
+        let rm = (i64::from(r) + i64::from(pr)) / 2;
+        let dr = i64::from(r) - i64::from(pr);
+        let dg = i64::from(g) - i64::from(pg);
+        let db = i64::from(b) - i64::from(pb);
+        let d = (((512 + rm) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rm) * db * db) >> 8);
+        if d < best_d {
+            best_d = d;
+            best = ansi;
+        }
+    }
+    best
 }
 
 /// A background is light when black text contrasts with it more than white text.
@@ -199,5 +298,63 @@ mod tests {
             prop_assert!(min_text2 + 0.05 >= ceiling.min(6.5), "text2 {min_text2} < {}", ceiling.min(6.5));
             prop_assert!(min_accent + 0.05 >= ceiling.min(4.5), "accent {min_accent} < {}", ceiling.min(4.5));
         }
+
+        #[test]
+        fn xterm256_quantizer_only_uses_fixed_cube_and_grayscale_indices(
+            r in 0u8..=255,
+            g in 0u8..=255,
+            b in 0u8..=255,
+        ) {
+            let idx = rgb_to_xterm256(r, g, b);
+            prop_assert!(idx >= 16, "must never map to remappable ANSI 0..=15: {idx}");
+        }
+    }
+
+    #[test]
+    fn xterm256_quantized_builtin_themes_preserve_wcag_contrast() {
+        use crate::theme::{Role, StyleSelection, builtin, resolve};
+        for def in builtin::all() {
+            if !def.paint_bg {
+                continue;
+            }
+            let theme = resolve(
+                &def,
+                StyleSelection::Auto,
+                &crate::theme::Background::Disabled,
+                false,
+            );
+            let q = |role: Role| {
+                let (r, g, b) = theme.palette.get(role).rgb().unwrap();
+                xterm256_to_rgb(rgb_to_xterm256(r, g, b))
+            };
+            let surfaces = [
+                q(Role::Canvas),
+                q(Role::Sidebar),
+                q(Role::Surface),
+                q(Role::SurfaceAlt),
+                q(Role::Elevated),
+            ];
+            let t1 = q(Role::Text1);
+            let t2 = q(Role::Text2);
+            let accent = q(Role::Accent);
+            let on_accent = q(Role::OnAccent);
+            for s in surfaces {
+                assert!(contrast(t1, s) >= 7.0, "{} text1 contrast low", theme.id);
+                assert!(contrast(t2, s) >= 4.5, "{} text2 contrast low", theme.id);
+                assert!(
+                    contrast(accent, s) >= 4.5,
+                    "{} accent contrast low",
+                    theme.id
+                );
+            }
+            assert!(
+                contrast(on_accent, accent) >= 4.5,
+                "{} on_accent contrast low",
+                theme.id
+            );
+        }
+        assert_eq!(rgb_to_ansi16(0, 0, 0), Ansi16::Black);
+        assert_eq!(rgb_to_ansi16(255, 255, 255), Ansi16::BrightWhite);
+        assert_eq!(rgb_to_ansi16(255, 0, 0), Ansi16::BrightRed);
     }
 }

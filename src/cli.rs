@@ -65,6 +65,13 @@ pub fn command(i: &I18n) -> Command {
                 .help(i.text("cli.style").to_owned()),
         )
         .arg(
+            Arg::new("no-mouse")
+                .long("no-mouse")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help(i.text("cli.no_mouse").to_owned()),
+        )
+        .arg(
             Arg::new("gh-proxy")
                 .long("gh-proxy")
                 .global(true)
@@ -842,11 +849,12 @@ fn dispatch(ctx: &Context, args: &clap::ArgMatches, preferences: &Preferences) -
                 .and_then(|s| crate::ops::docker::model::DockerTab::from_cli(s))
                 .unwrap_or(crate::ops::docker::model::DockerTab::Containers);
             let fullscreen = !matches.get_flag("embedded");
+            let tui_prefs = effective_tui_preferences(preferences, args.get_flag("no-mouse"));
             crate::tui::run_with_target(
                 ctx.clone(),
                 args.get_one::<String>("theme").map(String::as_str),
                 args.get_one::<String>("style").map(String::as_str),
-                preferences,
+                &tui_prefs,
                 crate::tui::LaunchTarget::Docker { tab, fullscreen },
             )?;
             Ok(0)
@@ -860,11 +868,12 @@ fn dispatch(ctx: &Context, args: &clap::ArgMatches, preferences: &Preferences) -
                 .and_then(|s| crate::ops::clash::model::ClashTab::from_cli(s))
                 .unwrap_or(crate::ops::clash::model::ClashTab::Overview);
             let fullscreen = !matches.get_flag("embedded");
+            let tui_prefs = effective_tui_preferences(preferences, args.get_flag("no-mouse"));
             crate::tui::run_with_target(
                 ctx.clone(),
                 args.get_one::<String>("theme").map(String::as_str),
                 args.get_one::<String>("style").map(String::as_str),
-                preferences,
+                &tui_prefs,
                 crate::tui::LaunchTarget::Clash { tab, fullscreen },
             )?;
             Ok(0)
@@ -873,16 +882,25 @@ fn dispatch(ctx: &Context, args: &clap::ArgMatches, preferences: &Preferences) -
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Err(Error::new("error.tty", "cqs list / cqs run"));
             }
+            let tui_prefs = effective_tui_preferences(preferences, args.get_flag("no-mouse"));
             crate::tui::run(
                 ctx.clone(),
                 args.get_one::<String>("theme").map(String::as_str),
                 args.get_one::<String>("style").map(String::as_str),
-                preferences,
+                &tui_prefs,
             )?;
             Ok(0)
         }
         Some((name, _)) => Err(Error::new("error.cli", name)),
     }
+}
+
+fn effective_tui_preferences(preferences: &Preferences, no_mouse: bool) -> Preferences {
+    let mut effective = preferences.clone();
+    if no_mouse {
+        effective.mouse_capture = Some(false);
+    }
+    effective
 }
 
 fn themes(ctx: &Context, json: bool) -> Result<()> {

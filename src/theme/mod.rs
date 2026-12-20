@@ -6,6 +6,121 @@ pub mod derive;
 pub mod file;
 pub mod resolve;
 
+/// Terminal color capability level used to prevent sending 24-bit True Color (`38;2` / `48;2`)
+/// SGR sequences to terminals that do not support them (such as Xshell 8 with default settings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColorDepth {
+    /// No color styling (`NO_COLOR` or `TERM=dumb`).
+    None,
+    /// Standard 16 ANSI colors (`TERM=linux`, `vt100`, etc.).
+    Ansi16,
+    /// xterm 256-color indexed palette (`38;5;N` / `48;5;N`, indices `16..=255`).
+    Ansi256,
+    /// Full 24-bit RGB True Color (`38;2;R;G;B` / `48;2;R;G;B`).
+    #[default]
+    TrueColor,
+}
+
+impl ColorDepth {
+    pub fn parse_override(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "truecolor" | "24bit" | "rgb" => Some(Self::TrueColor),
+            "256" | "256color" | "ansi256" => Some(Self::Ansi256),
+            "16" | "16color" | "ansi16" | "ansi" => Some(Self::Ansi16),
+            "none" | "off" | "plain" | "0" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Result of static environment inspection before optional active terminal probing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorProbePlan {
+    /// Environment definitively determines the terminal color depth.
+    Definite(ColorDepth),
+    /// Environment cannot prove 24-bit True Color (common over SSH when `sshd` strips `COLORTERM`);
+    /// probe the live terminal via `DECRQSS` and fall back to `fallback` if unsupported.
+    ProbeTrueColor { fallback: ColorDepth },
+}
+
+/// Determine terminal color capability from environment variables alone (pure & deterministic).
+pub fn plan_color_depth(
+    no_color: Option<&str>,
+    cqs_color: Option<&str>,
+    colorterm: Option<&str>,
+    term: Option<&str>,
+    term_program: Option<&str>,
+    wt_session: Option<&str>,
+) -> ColorProbePlan {
+    if let Some(raw) = cqs_color.map(str::trim).filter(|s| !s.is_empty())
+        && !raw.eq_ignore_ascii_case("auto")
+        && let Some(depth) = ColorDepth::parse_override(raw)
+    {
+        return ColorProbePlan::Definite(depth);
+    }
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return ColorProbePlan::Definite(ColorDepth::None);
+    }
+    let term_lower = term.unwrap_or_default().trim().to_ascii_lowercase();
+    if term_lower == "dumb" {
+        return ColorProbePlan::Definite(ColorDepth::None);
+    }
+    if let Some(ct) = colorterm.map(|s| s.trim().to_ascii_lowercase())
+        && (ct == "truecolor" || ct == "24bit")
+    {
+        return ColorProbePlan::Definite(ColorDepth::TrueColor);
+    }
+    if wt_session.is_some_and(|v| !v.is_empty()) {
+        return ColorProbePlan::Definite(ColorDepth::TrueColor);
+    }
+    if let Some(prog) = term_program.map(str::trim).filter(|s| !s.is_empty()) {
+        if prog.eq_ignore_ascii_case("Apple_Terminal") {
+            return ColorProbePlan::Definite(ColorDepth::Ansi256);
+        }
+        if matches!(
+            prog.to_ascii_lowercase().as_str(),
+            "iterm.app"
+                | "wezterm"
+                | "vscode"
+                | "ghostty"
+                | "hyper"
+                | "tabby"
+                | "warpterminal"
+                | "rio"
+                | "alacritty"
+                | "kitty"
+        ) {
+            return ColorProbePlan::Definite(ColorDepth::TrueColor);
+        }
+    }
+    if term_lower.ends_with("-direct")
+        || matches!(
+            term_lower.as_str(),
+            "xterm-kitty"
+                | "xterm-ghostty"
+                | "wezterm"
+                | "alacritty"
+                | "foot"
+                | "foot-extra"
+                | "rio"
+                | "contour"
+                | "ms-terminal"
+                | "mintty"
+        )
+    {
+        return ColorProbePlan::Definite(ColorDepth::TrueColor);
+    }
+    if matches!(
+        term_lower.as_str(),
+        "linux" | "vt100" | "vt102" | "vt220" | "ansi" | "cons25" | "sun"
+    ) {
+        return ColorProbePlan::Definite(ColorDepth::Ansi16);
+    }
+    ColorProbePlan::ProbeTrueColor {
+        fallback: ColorDepth::Ansi256,
+    }
+}
+
 /// A theme color. `Default` inherits the terminal's own foreground or background color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Color {

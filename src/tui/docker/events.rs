@@ -25,6 +25,72 @@ impl App {
         self.docker.modal.is_some()
     }
 
+    pub(in crate::tui) fn docker_modal_has_text_input(&self) -> bool {
+        matches!(
+            self.docker.modal,
+            Some(
+                DockerModal::PullImage { .. }
+                    | DockerModal::ExecForm { .. }
+                    | DockerModal::CreateNetwork { field: 0 | 1, .. }
+            )
+        )
+    }
+
+    pub(in crate::tui) fn docker_modal_paste(&mut self, text: &str) {
+        match self.docker.modal.as_mut() {
+            Some(DockerModal::PullImage { reference, error }) => {
+                if reference.insert_str(text) {
+                    *error = None;
+                }
+            }
+            Some(DockerModal::CreateNetwork {
+                name,
+                subnet,
+                field,
+                error,
+                ..
+            }) => {
+                let inserted = match *field {
+                    0 => name.insert_str(text),
+                    1 => subnet.insert_str(text),
+                    _ => false,
+                };
+                if inserted {
+                    *error = None;
+                }
+            }
+            Some(DockerModal::ExecForm {
+                shell,
+                user,
+                workdir,
+                field,
+                error,
+                ..
+            }) => {
+                let inserted = match *field {
+                    0 => shell.insert_str(text),
+                    1 => user.insert_str(text),
+                    _ => workdir.insert_str(text),
+                };
+                if inserted {
+                    *error = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn docker_paste(&mut self, text: &str) {
+        if self.docker.logs.searching {
+            if self.docker.logs.search.insert_str(text) {
+                let max_s = self.docker.effective_logs_max_scroll();
+                self.docker.logs.scroll = self.docker.logs.scroll.min(max_s);
+            }
+        } else if self.docker.filtering && self.docker.filter.insert_str(text) {
+            self.docker.clamp_cursors();
+        }
+    }
+
     pub(in crate::tui) fn docker_key(&mut self, key: KeyEvent) -> Result<Effect> {
         let idle = self.worker.is_none();
 
@@ -456,14 +522,15 @@ impl App {
             KeyCode::Right => self.docker.filter.right(),
             KeyCode::Home => self.docker.filter.cursor = 0,
             KeyCode::End => self.docker.filter.cursor = self.docker.filter.text.len(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.docker.filter.clear();
                 self.docker.clamp_cursors();
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.docker.filter.insert(c);
                 self.docker.clamp_cursors();
@@ -488,13 +555,14 @@ impl App {
             KeyCode::Right => self.docker.logs.search.right(),
             KeyCode::Home => self.docker.logs.search.cursor = 0,
             KeyCode::End => self.docker.logs.search.cursor = self.docker.logs.search.text.len(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.docker.logs.search.clear();
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.docker.logs.search.insert(c);
             }
@@ -1189,6 +1257,33 @@ impl App {
             };
             DockerModalGeometry::compute(area, modal, density)
         };
+        if matches!(
+            event.kind,
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+        ) {
+            if !geom.modal.contains(point) {
+                return Ok(Effect::None);
+            }
+            if let Some(idx) = hit_best(
+                geom.rows.iter().copied().enumerate().map(|(i, r)| (r, i)),
+                point,
+                slop,
+            ) {
+                match self.docker.modal.as_mut() {
+                    Some(DockerModal::CreateNetwork { field, .. }) if idx < 2 => {
+                        *field = idx;
+                    }
+                    Some(DockerModal::ExecForm { field, .. }) if idx < 3 => {
+                        *field = idx;
+                    }
+                    _ => {}
+                }
+            }
+            if self.docker_modal_has_text_input() {
+                self.pause_mouse_for_paste();
+            }
+            return Ok(Effect::None);
+        }
         if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             return Ok(Effect::None);
         }
@@ -1271,6 +1366,25 @@ impl App {
                     self.docker_scroll_right(false, 3);
                 } else if dk_geom.list_area.contains(point) {
                     self.docker.move_cursor(true);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => {
+                if self.docker.logs.searching {
+                    self.pause_mouse_for_paste();
+                    return Ok(Effect::None);
+                }
+                let right_chips_x = dk_geom
+                    .project_chip
+                    .or(dk_geom.scope_chip)
+                    .or(dk_geom.sort_chip)
+                    .map(|r| r.x.saturating_sub(1))
+                    .unwrap_or(dk_geom.filter_bar.right());
+                let in_filter_input = dk_geom.filter_bar.contains(point) && point.x < right_chips_x;
+                if in_filter_input && self.docker.tab != DockerTab::Daemon {
+                    self.docker.filtering = true;
+                    self.pause_mouse_for_paste();
+                } else if self.docker.filtering {
+                    self.pause_mouse_for_paste();
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1486,11 +1600,12 @@ fn edit_buffer(buf: &mut crate::tui::input::InputBuffer, key: KeyEvent) {
         KeyCode::Right => buf.right(),
         KeyCode::Home => buf.cursor = 0,
         KeyCode::End => buf.cursor = buf.text.len(),
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
+        KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
         KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            if !c.is_control()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             buf.insert(c);
         }

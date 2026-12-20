@@ -660,6 +660,16 @@ pub struct App {
     pub(super) socks_cache: RefCell<Option<SocksCacheEntry>>,
     /// Stat-fingerprinted cache of MCP config & token metadata to avoid per-frame disk I/O.
     pub(super) mcp_cache: RefCell<Option<McpCacheEntry>>,
+    /// Whether terminal mouse capture is enabled for this session (false under `--no-mouse` / config).
+    pub(super) mouse_capture_enabled: bool,
+    /// Temporarily suspend terminal mouse capture after right/middle-clicking an editable input so
+    /// SSH terminals (MobaXterm, PuTTY, Xshell) can perform native right-click paste.
+    pub(super) mouse_paste_paused: bool,
+    /// Whether the currently displayed toast is the transient paste-ready hint.
+    pub(super) mouse_paste_toast: bool,
+    /// Detected terminal color capability (`TrueColor` by default for deterministic tests;
+    /// quantized safely at render time to `Ansi256`/`Ansi16`/`None` on terminals like Xshell 8).
+    pub(super) color_depth: crate::theme::ColorDepth,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -773,6 +783,10 @@ impl App {
             docker_task_title: None,
             socks_cache: RefCell::new(None),
             mcp_cache: RefCell::new(None),
+            mouse_capture_enabled: true,
+            mouse_paste_paused: false,
+            mouse_paste_toast: false,
+            color_depth: crate::theme::ColorDepth::TrueColor,
         }
     }
 
@@ -798,11 +812,18 @@ impl App {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        let transparent_bg = preferences.transparent_bg.unwrap_or(false);
+        let transparent_bg = preferences
+            .transparent_bg
+            .unwrap_or(self.color_depth <= crate::theme::ColorDepth::Ansi16);
         let reduced_motion = preferences.reduced_motion.unwrap_or(false);
         self.ui_density =
             super::layout::UiDensityMode::from_pref(preferences.ui_density.as_deref());
         self.sidebar_collapsed = preferences.sidebar_collapsed.unwrap_or(false);
+        self.mouse_capture_enabled = preferences.mouse_capture.unwrap_or(true);
+        if !self.mouse_capture_enabled {
+            self.mouse_paste_paused = false;
+            self.mouse_paste_toast = false;
+        }
         self.clash.hide_ip = preferences.clash_hide_ip.unwrap_or(false);
         self.clash.service_order = preferences.clash_service_order.clone();
         self.clash.disabled_services = preferences.clash_disabled_services.clone();
@@ -1612,6 +1633,7 @@ impl App {
     }
 
     pub(super) fn notify(&mut self, text: String, tone: Tone) {
+        self.mouse_paste_toast = false;
         self.toast = Some(Toast {
             text,
             tone,
@@ -1621,6 +1643,76 @@ impl App {
 
     pub(in crate::tui) fn toast(&mut self, text: String, tone: Tone) {
         self.notify(text, tone);
+    }
+
+    /// True when the highest-priority active view or modal currently focuses an editable text input.
+    pub(super) fn text_input_active(&self) -> bool {
+        if self.confirmation.is_some()
+            || self.loading.is_some()
+            || self.socks_secret.is_some()
+            || self.mcp_access.is_some()
+        {
+            return false;
+        }
+        if let Some(form) = &self.form {
+            if form.picker.is_some() {
+                return true;
+            }
+            return form.index < form.values.len() && form.spec.fields[form.index].editable();
+        }
+        if self.prompt_preview.is_some() {
+            return false;
+        }
+        if self.docker_has_modal() {
+            return self.docker_modal_has_text_input();
+        }
+        if self.clash_has_modal() {
+            return self.clash_modal_has_text_input();
+        }
+        if self.notice.is_some() || self.help || self.log_modal {
+            return false;
+        }
+        if self.command_palette.is_some() {
+            return true;
+        }
+        if self.sidebar_overlay || self.theme_drawer.is_some() {
+            return false;
+        }
+        if self.is_docker_view() {
+            return self.docker.logs.searching || self.docker.filtering;
+        }
+        if self.is_clash_view() {
+            return self.clash.filtering;
+        }
+        false
+    }
+
+    pub(super) fn wants_mouse_capture(&self) -> bool {
+        self.mouse_capture_enabled && !self.mouse_paste_paused
+    }
+
+    pub(in crate::tui) fn pause_mouse_for_paste(&mut self) {
+        if !self.mouse_capture_enabled {
+            return;
+        }
+        self.mouse_paste_paused = true;
+        let msg = self.ctx.i18n.text("toast.mouse_paste_paused").to_owned();
+        self.notify(msg, Tone::Info);
+        self.mouse_paste_toast = true;
+    }
+
+    pub(in crate::tui) fn resume_mouse_after_paste(&mut self, clear_hint: bool) {
+        self.mouse_paste_paused = false;
+        if clear_hint && self.mouse_paste_toast {
+            self.toast = None;
+            self.mouse_paste_toast = false;
+        }
+    }
+
+    pub(super) fn sync_mouse_paste_state(&mut self) {
+        if self.mouse_paste_paused && !self.text_input_active() {
+            self.resume_mouse_after_paste(true);
+        }
     }
 
     pub(super) fn log(&mut self, text: impl AsRef<str>) {
@@ -1720,6 +1812,7 @@ impl App {
             .is_some_and(|toast| now.saturating_duration_since(toast.shown) >= fx::TOAST_LIFETIME)
         {
             self.toast = None;
+            self.mouse_paste_toast = false;
         }
         if let (Some(requested), Some(updated)) = (self.refreshing, self.snapshot.local.updated)
             && updated >= requested
