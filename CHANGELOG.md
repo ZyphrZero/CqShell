@@ -4,6 +4,17 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。各版本的独立发布说明见 [`docs/releases/`](docs/releases/)。
 
+## [v0.2.2] - 2026-12-20
+
+### 修复
+- **修复 MobaXterm / PuTTY 等 SSH 终端下 Backspace 无反应与右键粘贴失效（[#1](https://github.com/ZyphrZero/CqShell/issues/1)）**：
+  - 统一将终端发送的 `0x08`（`^H` / `Ctrl+H`）与 CSI u `'\x08'` 归一化为 `KeyCode::Backspace`，并放行 `KeyEventKind::Repeat` 长按连发，一次性覆盖表单、选择器、命令面板、Mihomo 过滤/测速设置、Docker 过滤/日志搜索/弹窗全部文本输入。
+  - 在 TUI 生命周期对称启用/关闭 Bracketed Paste（`?2004h` / `?2004l`），全量支持 `Event::Paste` 并自动清洗单行粘贴中的 `\r`/`\n` 等控制字符，避免粘贴订阅链接时误触提交。
+  - 在任意可编辑输入框内收到右键/中键点击时，优先聚焦点击字段并临时暂停终端鼠标捕获（提示再次右键即可触发终端原生粘贴，粘贴完成或离开文本输入焦点后自动恢复）；同时支持 `Shift+右键` / `Shift+Insert` 单次粘贴，并新增 `--no-mouse` 启动参数及 `config.toml` 的 `mouse_capture = false` 配置项。
+- **修复 Xshell 8 默认配置下运行 `cqs` 出现红/黄/绿屏与删除线异常（[#2](https://github.com/ZyphrZero/CqShell/issues/2)）**：
+  - 新增终端色彩能力检测（结合 `CQS_COLOR` / `NO_COLOR` / `COLORTERM` / `TERM` / `TERM_PROGRAM` 与 Unix TTY 下带 `DA1` 哨兵的非破坏性 `DECRQSS` 真彩色主动探测）及帧缓冲级 O(1) 色彩量化降级（`TrueColor → Ansi256 → Ansi16 → None`）。
+  - Xshell 8 默认未开启「使用真彩色」时（无论 `TERM=xterm` 还是 `TERM=xterm-256color`）自动降级为 xterm 256 色（`38;5;N` / `48;5;N`，避开可重映射的 `0..=15` 索引并保持全部内置主题 WCAG 对比度），杜绝 `38;2` / `48;2` 参数被误解析为红/绿/黄/紫红背景与删除线；同时在支持 `DECRQSS` 或设置了 `COLORTERM=truecolor` 的 SSH 终端中完整保留 24-bit 真彩色；CLI `terminal.preview` 同步适配。
+
 ## [v0.2.1] - 2026-11-27
 
 > 本版本紧接 `v0.2.0` 发布，除下方修复与文档媒体更新外，完整包含 `v0.2.0` 的全部新特性与加固（详见紧邻的 `v0.2.0` 节与 [`docs/releases/v0.2.1.md`](docs/releases/v0.2.1.md)）。
@@ -122,7 +133,8 @@
 - 支持 Pi、Claude Code、Codex 官方独立二进制校验安装（无需 Node.js / npm）及常用系统工具独立安装。
 - 支持按需查询公网 IP/ISP、一键优化批处理清单与事务化备份恢复。
 
-[Unreleased]: https://github.com/ZyphrZero/CqShell/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ZyphrZero/CqShell/compare/v0.2.2...HEAD
+[v0.2.2]: https://github.com/ZyphrZero/CqShell/compare/v0.2.1...v0.2.2
 [v0.2.1]: https://github.com/ZyphrZero/CqShell/compare/v0.2.0...v0.2.1
 [v0.2.0]: https://github.com/ZyphrZero/CqShell/compare/v0.1.8...v0.2.0
 [v0.1.8]: https://github.com/ZyphrZero/CqShell/compare/v0.1.7...v0.1.8
